@@ -5,7 +5,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan, MoreThan } from 'typeorm';
+import { Repository, LessThan, MoreThan, DataSource } from 'typeorm';
 import { Booking } from './entities/booking.entity';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { Room } from '../rooms/entities/room.entity';
@@ -14,6 +14,7 @@ import { User } from '../users/entities/user.entity';
 @Injectable()
 export class BookingsService {
   constructor(
+    private dataSource: DataSource,
     @InjectRepository(Booking)
     private bookingsRepository: Repository<Booking>,
     @InjectRepository(Room)
@@ -41,32 +42,46 @@ export class BookingsService {
       );
     }
 
-    const room = await this.roomsRepository.findOne({ where: { id: roomId } });
-    if (!room) throw new NotFoundException('Кімнату не знайдено');
+    return this.dataSource.transaction(async (manager) => {
+      const room = await manager.findOne(Room, {
+        where: { id: roomId },
+        lock: { mode: 'pessimistic_write' },
+      });
 
-    const user = await this.usersRepository.findOne({ where: { id: userId } });
-    if (!user) throw new NotFoundException('Користувача не знайдено');
+      if (!room) {
+        throw new NotFoundException('Кімнату не знайдено');
+      }
 
-    const conflict = await this.bookingsRepository.findOne({
-      where: {
-        room: { id: roomId },
-        startTime: LessThan(end),
-        endTime: MoreThan(start),
-      },
+      const user = await manager.findOne(User, {
+        where: { id: userId },
+      });
+
+      if (!user) {
+        throw new NotFoundException('Користувача не знайдено');
+      }
+
+      const conflict = await manager.findOne(Booking, {
+        where: {
+          room: { id: roomId },
+          startTime: LessThan(end),
+          endTime: MoreThan(start),
+        },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (conflict) {
+        throw new BadRequestException('Ця кімната вже заброньована на цей час');
+      }
+
+      const booking = manager.create(Booking, {
+        startTime: start,
+        endTime: end,
+        room,
+        user,
+      });
+
+      return manager.save(booking);
     });
-
-    if (conflict) {
-      throw new BadRequestException('Ця кімната вже заброньована на цей час');
-    }
-
-    const booking = this.bookingsRepository.create({
-      startTime: start,
-      endTime: end,
-      room,
-      user,
-    });
-
-    return this.bookingsRepository.save(booking);
   }
 
   async remove(id: number, currentUser: { id: number; role: string }) {
@@ -92,8 +107,8 @@ export class BookingsService {
       );
     }
 
-    await this.bookingsRepository.remove(booking);
-    return { message: 'Бронювання успішно скасовано' };
+    await this.bookingsRepository.softRemove(booking);
+    return { message: 'Бронювання успішно скасовано (soft-deleted)' };
   }
 
   async findFutureByUser(
